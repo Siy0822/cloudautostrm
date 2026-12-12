@@ -346,6 +346,25 @@ class GuangyaClientLite:
             raise RuntimeError("响应格式异常")
         return payload
 
+    def captcha_init(self, *, action: str, meta: dict[str, Any]) -> dict[str, Any]:
+        """通用人机校验初始化（按 action + meta 签发 captcha_token）。"""
+        body: dict[str, Any] = {
+            "client_id": self.CLIENT_ID,
+            "action": action,
+            "device_id": self.device_id,
+            "meta": dict(meta or {}),
+        }
+        headers = self._account_headers()
+        headers["authorization"] = None
+        response = self._session.post(
+            f"{self.API_ACCOUNT}/shield/captcha/init",
+            headers=headers,
+            json=body,
+            timeout=20,
+        )
+        response.raise_for_status()
+        return response.json()
+
     def login_sms_init(self, phone_number: str, captcha_token: str | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {
             "client_id": self.CLIENT_ID,
@@ -1192,6 +1211,23 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         self._auth_state["verification_id"] = verification_id
         return payload
 
+    def _captcha_token_for(self, action: str, meta: dict[str, Any], *, fallback: str = "") -> str:
+        """为指定 action 单独申请人机校验 token。
+
+        光鸭的 captcha token 是按 (action, meta) 绑定的：
+        - /auth/verification 要求 meta 绑定校验手机号；
+        - /auth/signin 要求 meta.username 等于纯数字手机号。
+        复用同一个 token 会得到 400 captcha_invalid（此前「填写验证码后点验证 500」即此因）。
+        申请失败时回退到 fallback，保持旧行为不倒退。
+        """
+        try:
+            payload = self._client.captcha_init(action=action, meta=meta)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("[guangya] captcha_init failed action=%s: %s", action, exc)
+            return fallback
+        token = _clean_text(_deep_get(payload, "captcha_token", "captchaToken"))
+        return token or fallback
+
     def submit_sms(self, sms_code: str) -> Any:
         if not self._auth_state or self._auth_state.get("method") != "sms":
             raise RuntimeError("短信会话已失效，请重新检测账号")
@@ -1204,7 +1240,19 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         verification_token = _clean_text(_deep_get(verify_payload, "verification_token", "verificationToken"))
         if not verification_token:
             raise RuntimeError(_extract_message(verify_payload, "短信验证码校验失败"))
-        signin_payload = self._client.login_sms_signin(_clean_text(sms_code), verification_token, phone_number, captcha_token)
+        # signin 的 captcha token 必须单独按 meta.username（纯数字）申请
+        plain_phone = re.sub(r"\D", "", phone_number)
+        signin_captcha = self._captcha_token_for(
+            "POST:/v1/auth/signin",
+            {"username": plain_phone},
+            fallback=captcha_token,
+        )
+        signin_payload = self._client.login_sms_signin(
+            _clean_text(sms_code),
+            verification_token,
+            plain_phone,
+            signin_captcha,
+        )
         access_token = _clean_text(signin_payload.get("access_token"))
         if not access_token:
             raise RuntimeError(_extract_message(signin_payload, "光鸭云盘登录失败"))
