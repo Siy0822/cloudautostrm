@@ -16,6 +16,7 @@ from typing import Any, Sequence
 from sqlalchemy import case, false as sa_false, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.media_permissions import write_media_bytes
 from app.core.path_utils import escape_like as _escape_like
 from app.models.strm_scrape import StrmScrapeItem
 from app.services.dl302_strm import truncate_component_utf8
@@ -658,7 +659,7 @@ def _write_single_scrape_files(
         nfo_path = (parent_dir / ep_nfo_name) if is_flat_multi else (parent_dir / "movie.nfo")
         if overwrite or not nfo_path.exists():
             nfo_path.parent.mkdir(parents=True, exist_ok=True)
-            nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
+            write_media_bytes(nfo_path, nfo_service.render_movie_nfo(proxy_item, details))
         if download_images:
             nfo_service.download_artwork_for_dir(
                 parent_dir,
@@ -678,13 +679,13 @@ def _write_single_scrape_files(
     ) and (overwrite or not tvshow_nfo.exists())
     if should_write_tvshow:
         tvshow_nfo.parent.mkdir(parents=True, exist_ok=True)
-        tvshow_nfo.write_bytes(nfo_service.render_tvshow_nfo(proxy_item, details))
+        write_media_bytes(tvshow_nfo, nfo_service.render_tvshow_nfo(proxy_item, details))
     if tvshow_written_dirs is not None:
         tvshow_written_dirs.add(show_dir_key)
     ep_nfo = parent_dir / ep_nfo_name
     if overwrite or not ep_nfo.exists():
         ep_nfo.parent.mkdir(parents=True, exist_ok=True)
-        ep_nfo.write_bytes(nfo_service.render_episode_nfo(proxy_item, details))
+        write_media_bytes(ep_nfo, nfo_service.render_episode_nfo(proxy_item, details))
     if download_images:
         should_dl_show_art = artwork_done_dirs is None or show_dir_key not in artwork_done_dirs
         if should_dl_show_art:

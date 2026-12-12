@@ -5,6 +5,37 @@
 
 ---
 
+## [v3.0.1] - 2026-12-13（修复：STRM/NFO/封面落盘权限退化导致 Emby/Jellyfin 媒体库不更新）
+
+> **数据库迁移**：零新迁移（保持单一 Alembic head `20261211_v3000_merge_dl302_cas_tables`）；零新增路由、零 OpenAPI 变更。
+
+### 问题
+
+`docker-entrypoint.sh` 自 v2.19.0（凭据硬化第 22 条）起以 `umask 077` 启动**整棵进程树**。该掩码对 `/app/backend/data`（`app.db` / `secrets.json` / 备份）是必要的，但同时作用于 `/strm` 媒体卷：
+
+- `os.open(..., 0o644)` 被削成 `0600`，`Path.write_bytes()` / `Path.mkdir(parents=True)` 同理落成 `0600` 文件与 `0700` 目录；
+- Emby / Jellyfin 官方镜像内扫描器以非 root 用户（`bin`，uid 2）运行，读到 `-rw------- root:root` 直接被拒；
+- 现象：`.strm` / `.nfo` 全量已生成、CAS 侧「刷新成功」HTTP 204，但媒体库扫描 **0 秒「完成」** 且条目不再增加，容器日志刷 `Permission denied`（实测单日 6.4 万条）。
+
+该问题与 STRM 生成、TMDB 刮削、Emby 刷新接口均无关，纯属落盘权限，故此前所有「重新同步 / 重新刮削 / 手动刷新媒体库」均无效。
+
+### 修复
+
+1. **新增 `app/core/media_permissions.py`**：媒体面权限公共工具（`fchmod_media_fd` / `chmod_media_file` / `chmod_media_dir` / `ensure_media_dir` / `write_media_bytes` / `write_media_text`），统一 文件 `0644` + 目录 `0755`，幂等、跳过符号链接、失败只告警不抛。
+2. **落盘侧显式复位权限**（不依赖 umask）：
+   - `.strm` 原子写：`dl302_strm_parts/streaming_writer.py`、`incremental_ops.py`、`manifest_store.py` 在 `os.open()` 后紧接 `fchmod_media_fd(fd)`（`os.replace()` 保留该模式）；
+   - `_SafeDirCache` 新建作品/季目录、STRM 根目录创建后 `chmod_media_dir`；
+   - NFO 与封面：`media_post/nfo.py`、`strm_scrape/scraper.py`、`strm_scrape/batch_engine.py` 改走 `write_media_bytes`（父目录一并修正）；
+   - 伴随字幕/侧车：`dl302_strm_parts/sidecar_mirror.py` 落盘后 `chmod_media_file`、`os.replace` 前 `chmod_media_dir`。
+3. **entrypoint 收窄 umask 作用域**：`umask 077` 仅保留给凭据面（`data/` 700、`*.db` / `secrets.json` / 备份 600 仍显式 `chmod`），媒体面在 `exec supervisord` 前回归 `STRM_UMASK`（默认 `022`，非法值告警回退）；凭据面硬化不依赖 umask 继承，安全性不降级。
+4. **升级兼容**：存量实例中已被写成 `0600` 的历史文件由应用层在**下一次同步/刮削覆盖时**自动复位；需要立即生效可执行一次 `chmod -R a+rX /strm`（仅放开读，不加宽写权限）。
+
+### 验证
+
+- 回归脚本在 `umask 077` 下逐项断言：原子写落 `0644`、`write_media_bytes/text` 落 `0644`、`ensure_media_dir` 自 root 向下逐级 `0755`、幂等不重复 chmod、符号链接不跟随（卷外文件保持 `0600`）、`data/` 与 `secrets.json` 仍 `0700/0600`；
+- 真机（armbian aarch64 + Emby 4.10.3.0，EmbyServer 以 `bin` 运行）：放开权限后 Emby 三个库 29 秒扫描完成，条目与磁盘 `.strm` 数量逐剧一致（151 集），海报/Logo/Thumb 全部抓取成功，`Permission denied` 归零；
+- 静态门禁全绿：`check_line_endings` / `check_static_f823` / `check_error_catalog` / `check_architecture_bounds` / `check_swallow --baseline` / `check_structure_ratchet --baseline`（`oversized_functions=99/117`、`oversized_files=38/38`、`fat_route_db_calls=0/0`）。
+
 ## [v3.0.0] - 2026-12-12（v3.0.0 正式公开发布：Go 单二进制原生数据面 + 同盘多账号主/子号分流 + `media_parser/` 统一解析 + PB 级 DB Manifest + 全站 UX 第一公里闭环与 6 项真机收口打磨）
 
 > **数据库迁移**：包含 `v2.63.0` → `v3.0.0` 期间全部双库幂等迁移（单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 对齐 **`v3.0.0`** / **`523`** 条路径零漂移；Open-Core 架构为 **Go 单二进制原生数据面 `cloudautostrm-dataplane` + 37 个纯服务/核心 Cython 模块（0 路由 Cython）+ 开源控制面**，`NO_SHELL_IMPORT_CORE=0`、`scripts/sync_public_oss.py --dry-run` `8/8` 全绿；全套 8 道静态/吞错/错误码/跨模块/结构棘轮/换行/OSS 门禁全 **`0`**〔`fat_route_db_calls=0/0`、`oversized_functions=113/117`、`oversized_files=38/38`〕；Go 12/12 包 `-race` + `goleak` 全绿；全量 219 个后端隔离库套件 `0 failed`；前端 `vue-tsc` + 全量 Vitest + `vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.0.0-r6`）。

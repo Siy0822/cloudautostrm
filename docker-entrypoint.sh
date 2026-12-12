@@ -2,7 +2,17 @@
 set -e
 
 # v2.19.0 / v3.0.0 / v3.2.0 凭据与 UDS 套接字目录权限硬化（600/700）+ 可选非 root PUID/PGID 降权
+#
+# v3.0.1 修复：`umask 077` 曾被无条件施加于整棵进程树，导致 `/strm` 媒体卷落盘的
+# `.strm` / `.nfo` / `poster.jpg` 全部变成 `0600 root:root`，Emby / Jellyfin 以非 root
+# 用户扫描时读不到任何文件（日志刷 `Permission denied`，媒体库扫描「0 秒完成」且不再新增条目）。
+# 现在仅对凭据面（data / secrets / 备份）保持 077，媒体面向 `STRM_UMASK`（默认 022）回归。
+# 应用层另有 `app/core/media_permissions.py` 显式 `fchmod 0644`，即使宿主机收紧 umask 也不会退化为 600。
 umask 077
+STRM_UMASK="${STRM_UMASK:-022}"
+case "$STRM_UMASK" in
+  ''|*[!0-7]*) echo "[entrypoint][WARN] 非法 STRM_UMASK=$STRM_UMASK（必须为八进制数字），回退 022" >&2; STRM_UMASK=022 ;;
+esac
 
 PUID="${PUID:-0}"
 PGID="${PGID:-0}"
@@ -49,6 +59,10 @@ if [ -x /usr/local/bin/cloudautostrm-dataplane ]; then
 else
   echo "[entrypoint] 纯开源壳模式（Dockerfile.oss），启动单 Python 控制面 + Nginx (:5115)"
 fi
+
+# v3.0.1：媒体面在此回归 STRM_UMASK（凭据面已由上方 chmod 600/700 显式落实，不依赖 umask 继承），
+# 非 root 降权分支与 root 分支共用同一有效掩码
+umask "$STRM_UMASK"
 
 # v3.2.0 (WP-4 · INV-43): 向下 100% 兼容的可选非 root 降权
 # - 默认 PUID=0 / PGID=0：保持 root 运行，存量 chmod 700/600 老数据卷零破坏无感平滑升级
