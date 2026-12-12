@@ -76,10 +76,24 @@ def _extract_items(payload: Any) -> list[dict[str, Any]]:
 
 
 def _extract_items_strict(payload: Any) -> list[dict[str, Any]]:
-    """严格提取光鸭列表字段：缺有效 list 键或 data 为非预期类型时抛 ProtocolDriftError，不伪装空目录。"""
+    """严格提取光鸭列表字段：缺有效 list 键或 data 为非预期类型时抛 ProtocolDriftError，不伪装空目录。
+
+    例外：光鸭对**空目录**返回 `{"msg": "success", "data": {}}`（无 list 键），
+    这是正常的「目录为空」而不是协议漂移。旧实现会把空目录一律判成 protocol_drift，
+    导致 lsdir 扫描、目录缓存刷新与 STRM 全量同步在遇到任一空目录时整批失败。
+    """
     from app.extensions.runtime.drive_op import ProtocolDriftError
 
     data = _extract_data(payload)
+    if _is_success(payload) and isinstance(data, dict) and not any(
+        key in data for key in ("list", "items", "records", "rows", "fileList", "files")
+    ):
+        # 成功响应 + 无列表字段 + data 为空（或仅有 total=0 之类标量）→ 空目录
+        has_payload = any(
+            not isinstance(value, (int, float, str, bool, type(None))) for value in data.values()
+        )
+        if not has_payload:
+            return []
     if isinstance(data, list):
         return [item for item in data if isinstance(item, dict)]
     if isinstance(data, dict):
@@ -1071,7 +1085,22 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
 
     def init(self) -> Any:
         # 匿名分享模式下不要探测用户态接口，避免公开预览场景被账号态失败干扰。
+        # 但 no_login 也被「文件管理/选目录」这类账号态调用复用
+        # （DatabaseAccountManager(db, no_login=True)），此时适配器已带 token，
+        # 直接 return False 会让 _ensure_login() 抛「未登录或 Token 无效」，
+        # 表现为浏览目录/选目录 500。这里改为：带 token 时只做静默探活，绝不触发短信登录。
         if self.no_login:
+            info = self._try_user_info()
+            if info:
+                self.is_active = True
+                self.nickname = _clean_text(_deep_get(info, "nickname", "nickName", "username", "phoneNumber")) or self._account_name
+                self._sync_runtime_config()
+                return info
+            if self._client.token and self._validate_token_via_fs():
+                self.is_active = True
+                self.nickname = _clean_text(self.config.get("phone_number")) or self._account_name
+                self._sync_runtime_config()
+                return {"nickname": self.nickname, "phoneNumber": _clean_text(self.config.get("phone_number"))}
             return False
         info = self._try_user_info()
         if info is None:
@@ -1110,6 +1139,44 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             },
             adapter=self,
         )
+
+    def start_sms_login(self, phone: str = "") -> Dict[str, Any]:
+        """发起光鸭「手机号 + 短信验证码」登录会话。
+
+        面板「添加账号」抽屉走的是 `POST /api/drive-accounts/auth/sms/start`：
+        该路由用 `no_login=True` 构造适配器，若适配器没有 start_sms_login，
+        会回退到 `adapter.init()`——而 no_login 分支不会触发短信挑战，
+        于是直接抛出「该凭据已有效，无需短信重新登录」，用户无法完成首次登录。
+        这里显式实现该方法：走官方 captcha/init 拿 captcha_token 并写入 _auth_state，
+        后续 sms/send、sms/submit 复用既有 send_sms / submit_sms 流程。
+        """
+        phone_number = _clean_text(phone) or _clean_text(self.config.get("phone_number"))
+        if not phone_number:
+            raise RuntimeError("请先填写光鸭云盘绑定的手机号")
+        if phone_number != _clean_text(self.config.get("phone_number")):
+            self.config["phone_number"] = phone_number
+        init_result = self._client.login_sms_init(phone_number)
+        captcha_token = _clean_text(_deep_get(init_result, "captcha_token", "captchaToken"))
+        if not captcha_token:
+            challenge_url = _clean_text(_deep_get(init_result, "url", "captcha_url"))
+            detail = "需要先完成人机验证" + (f": {challenge_url}" if challenge_url else "")
+            raise RuntimeError(detail)
+        self._auth_state = {
+            "method": "sms",
+            "phone_number": phone_number,
+            "captcha_token": captcha_token,
+            "target": "ANY",
+        }
+        return {
+            "mobile": self._mask_mobile(phone_number),
+            "raw_phone": phone_number,
+            "stage": "sms_login",
+            "second_mode": "sms",
+            "cooldown_seconds": 60,
+            "editable_phone": True,
+            "show_name": self._account_name,
+            "hint": "输入光鸭云盘收到的短信验证码即可完成登录。",
+        }
 
     def send_sms(self) -> Dict[str, Any]:
         if not self._auth_state or self._auth_state.get("method") != "sms":
