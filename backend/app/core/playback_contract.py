@@ -38,6 +38,16 @@ class Dl2DriveSpec:
     note: str = ""
 
 
+# v3.0.2: 传输策略取值与归一化（/dl2/ 反代驱动的 proxy / redirect 二态单一真相源）
+DL2_TRANSPORTS: tuple[str, ...] = ("proxy", "redirect")
+
+
+def normalize_dl2_transport(raw: str, default: str = "proxy") -> str:
+    """归一化传输策略：合法值原样返回，空值/非法值回落 default（防拼写错误把反代变成不可用）。"""
+    value = str(raw or "").strip().lower()
+    return value if value in DL2_TRANSPORTS else (default if default in DL2_TRANSPORTS else "proxy")
+
+
 DL2_DRIVE_SPECS: dict[str, Dl2DriveSpec] = {
     "189": Dl2DriveSpec(
         drive_key="189",
@@ -113,11 +123,12 @@ DL2_DRIVE_SPECS: dict[str, Dl2DriveSpec] = {
         drive_key="guangya",
         drive_type="guangya",
         label="光鸭云盘",
-        mode="proxy",
+        # v3.0.2: 支持 DL2_GUANGYA_TRANSPORT=redirect 切真 302（客户端直连 CDN，服务器零流量），默认仍为流式反代
+        mode=normalize_dl2_transport(getattr(settings, "dl2_guangya_transport", "")),
         ua_bound=False,
         follow_cdn_hop=False,
         default_ttl=600,
-        note="服务端 Range 流式反代 + 长连接池 + 片头 2MB/片尾 1MB 内存快缓",
+        note="服务端 Range 流式反代 + 长连接池 + 片头 2MB/片尾 1MB 内存快缓（DL2_GUANGYA_TRANSPORT=redirect 可切真 302）",
     ),
 }
 

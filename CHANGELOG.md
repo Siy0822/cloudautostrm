@@ -5,6 +5,44 @@
 
 ---
 
+## [v3.0.1] - 2026-12-13（新增：光鸭云盘可选用真 302 直连，`DL2_GUANGYA_TRANSPORT` 一键切换）
+
+> **数据库迁移**：零新迁移；零新增路由、零 OpenAPI 变更。默认行为与旧版完全一致（仍为流式反代）。
+
+### 问题
+
+光鸭云盘在 `DL2_DRIVE_SPECS` 中硬编码 `mode="proxy"`，所有播放字节都过服务端。真机实测（同一条 `.strm`、同一客户端网络）：
+
+| 链路 | 实测速度 |
+|---|---|
+| CAS 反代（`x-dl2-mode: proxy`，206 流式） | **2.4–3.8 MB/s** |
+| CDN 直连（`x-dl2-mode: redirect`，302 → `*.guangyacdn.com`） | **18.8–26.9 MB/s**，单连接 400MB 稳态 24.9 MB/s |
+
+反代侧的上限就是家庭宽带上行（实测 cloudflare `__up` 100MB/14.84s ≈ 6.7 MB/s），再怎么调窗口/并行也到不了 CDN 直连的量级；同一台机器上 MediaFlux 走 302 一直是这个速度。
+
+同时说明：光鸭 CDN 侧对**单出口 IP 有总量限速**（多连接不聚合：4 段并行 7.8 MB/s、16 并发 9×503），所以 302 只解决「流量过本机」，解决不了「单 IP 上限」。
+
+### 修复
+
+1. `app/core/settings.py` 新增 `dl2_guangya_transport`（环境变量 `DL2_GUANGYA_TRANSPORT`，默认 `proxy`），沿用本仓既有的 `Field(default=..., validation_alias=...)` 约定。
+2. `app/core/playback_contract.py` 新增 `DL2_TRANSPORTS = ("proxy", "redirect")` 与纯函数 `normalize_dl2_transport()`（大小写/空白归一化，空值与非法值回落 `proxy`，避免拼错一个字符就把反代切成不可用）；`DL2_DRIVE_SPECS["guangya"].mode` 改由该函数解析。
+3. `.env.example` 与 `README.md`「核心环境变量速查」补文档，写明两种模式的代价（302 会把带签直链暴露给客户端；Token 失效时直接报错而非流式重试；`.strm` 无需重新生成）。
+
+不动镜像、不加路由、不改数据库；默认值不变即零行为变化。
+
+### 验证
+
+```
+$ for v in "" redirect REDIRECT bogus proxy; do DL2_GUANGYA_TRANSPORT="$v" python -c '...'; done
+''        -> proxy     | others: {'189':'redirect','115':'redirect','139':'redirect','123':'redirect','aliyun':'redirect','quark':'proxy','uc':'proxy'}
+'redirect'-> redirect  | others: {... 同上不变 ...}
+'REDIRECT'-> redirect  | others: {... 同上不变 ...}
+'bogus'   -> proxy     | others: {... 同上不变 ...}
+'proxy'   -> proxy     | others: {... 同上不变 ...}
+```
+
+其余 7 个盘的 `mode` 逐项对照保持不变；门禁结果见 PR 描述。
+
 ## [v3.0.0] - 2026-12-12（v3.0.0 正式公开发布：Go 单二进制原生数据面 + 同盘多账号主/子号分流 + `media_parser/` 统一解析 + PB 级 DB Manifest + 全站 UX 第一公里闭环与 6 项真机收口打磨）
 
 > **数据库迁移**：包含 `v2.63.0` → `v3.0.0` 期间全部双库幂等迁移（单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 对齐 **`v3.0.0`** / **`523`** 条路径零漂移；Open-Core 架构为 **Go 单二进制原生数据面 `cloudautostrm-dataplane` + 37 个纯服务/核心 Cython 模块（0 路由 Cython）+ 开源控制面**，`NO_SHELL_IMPORT_CORE=0`、`scripts/sync_public_oss.py --dry-run` `8/8` 全绿；全套 8 道静态/吞错/错误码/跨模块/结构棘轮/换行/OSS 门禁全 **`0`**〔`fat_route_db_calls=0/0`、`oversized_functions=113/117`、`oversized_files=38/38`〕；Go 12/12 包 `-race` + `goleak` 全绿；全量 219 个后端隔离库套件 `0 failed`；前端 `vue-tsc` + 全量 Vitest + `vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.0.0-r6`）。

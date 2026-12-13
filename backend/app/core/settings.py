@@ -297,6 +297,8 @@ class Settings(BaseSettings):
     dl2_timeout: int = Field(default=15, validation_alias="DL2_TIMEOUT")
     dl2_prewarm_enabled: bool = Field(default=True, validation_alias="DL2_PREWARM_ENABLED")
     dl2_prewarm_limit: int = Field(default=50, validation_alias="DL2_PREWARM_LIMIT")
+    # v3.0.2：光鸭云盘传输策略（proxy=服务端 Range 流式反代｜redirect=真 302 直连 CDN），默认保持历史行为
+    dl2_guangya_transport: str = Field(default="proxy", validation_alias="DL2_GUANGYA_TRANSPORT")
     # v2.20 Q4: 夸克 HTTP 超时配置（普通请求默认 15s，ls_dir / query_task 默认 30s）
     quark_http_timeout: float = Field(default=15.0, validation_alias="QUARK_HTTP_TIMEOUT")
     quark_http_timeout_ls: float = Field(default=30.0, validation_alias="QUARK_HTTP_TIMEOUT_LS")
