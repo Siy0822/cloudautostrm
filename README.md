@@ -241,6 +241,7 @@ services:
 | `DRIVE_ACCOUNT_LSDIR_SCAN_RATE_LIMIT_PER_SECOND` | `1.0` | 网盘目录扫描全局限速（请求/秒），调低可防网盘风控 |
 | `APP_TELEGRAM_GROUP_URL` | `https://t.me/cloudautostrm` | Web 界面与 TG 机器人展示的交流群链接（设为 `none` 可隐藏） |
 | `LOG_LEVEL` | `INFO` | 日志级别（可在「运维与日志 → 探针与诊断」一键临时开启 DEBUG 并导出脱敏诊断包） |
+| `DL2_GUANGYA_TRANSPORT` | `proxy` | 光鸭云盘 `/dl2/guangya/` 传输策略：`proxy`=服务端 Range 流式反代（历史行为，全部流量过本机）；`redirect`=真 302 直连 `guangyacdn.com`（服务器零播放流量，客户端需能直连 CDN；直链带签名会暴露给播放器，且光鸭 Token 失效时返回错误而非流式重试）。改完重建容器生效，`.strm` 无需重新生成 |
 
 <details>
 <summary>🧩 进阶：独立构建纯开源控制面外壳（仅开发者 / 外部核心接入）</summary>

@@ -28,6 +28,7 @@ import requests
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.media_permissions import chmod_media_dir, chmod_media_file
 from app.core.net_safety import is_path_within, is_same_origin, validate_outbound_url, validate_strm_root_path
 from app.core.path_utils import escape_like as _escape_like
 from app.models.drive_account import DriveAccount
@@ -543,6 +544,7 @@ def _default_download_sidecar(
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
+    chmod_media_dir(target_path.parent)
     tmp_path = target_path.with_name(f".strmtmp.{secrets.token_hex(6)}")
     for link_attempt in range(2):
         force_fresh = link_attempt > 0
@@ -581,6 +583,7 @@ def _default_download_sidecar(
                 use_proxy=use_proxy,
             )
             os.replace(tmp_path, target_path)
+            chmod_media_file(target_path)
             return written
         except Exception as dl_exc:
             try:

@@ -26,6 +26,7 @@ from typing import Any, Callable, Sequence
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.media_permissions import write_media_bytes
 from app.models.tmdb_media_cache import TMDBMediaCache
 from app.services.media_post import nfo as nfo_service
 from app.services.monitor_organize import identify
@@ -862,7 +863,7 @@ def process_work_group(
                 nfo_path = (parent_dir / f"{stem}.nfo") if is_flat_multi else (parent_dir / "movie.nfo")
                 if eff_overwrite or not nfo_path.exists():
                     nfo_path.parent.mkdir(parents=True, exist_ok=True)
-                    nfo_path.write_bytes(nfo_service.render_movie_nfo(proxy_item, details))
+                    write_media_bytes(nfo_path, nfo_service.render_movie_nfo(proxy_item, details))
                 if download_images:
                     art_key = f"movie_file:{parent_dir}/{stem}" if is_flat_multi else f"movie:{parent_dir}"
                     need_art = False
@@ -893,11 +894,11 @@ def process_work_group(
                     tvshow_nfo = show_dir / "tvshow.nfo"
                     if eff_overwrite or not tvshow_nfo.exists():
                         tvshow_nfo.parent.mkdir(parents=True, exist_ok=True)
-                        tvshow_nfo.write_bytes(nfo_service.render_tvshow_nfo(proxy_item, details))
+                        write_media_bytes(tvshow_nfo, nfo_service.render_tvshow_nfo(proxy_item, details))
                 ep_nfo = parent_dir / f"{stem}.nfo"
                 if eff_overwrite or not ep_nfo.exists():
                     ep_nfo.parent.mkdir(parents=True, exist_ok=True)
-                    ep_nfo.write_bytes(nfo_service.render_episode_nfo(proxy_item, details))
+                    write_media_bytes(ep_nfo, nfo_service.render_episode_nfo(proxy_item, details))
                 if download_images:
                     art_key = f"tv:{show_key}"
                     need_art = False

@@ -26,6 +26,7 @@ from sqlalchemy.dialects import mysql as mysql_dialect
 from sqlalchemy.dialects import sqlite as sqlite_dialect
 from sqlalchemy.orm import Session
 
+from app.core.media_permissions import fchmod_media_fd
 from app.core.path_utils import escape_like as _escape_like
 from app.models.strm_manifest_entry import StrmManifestEntry
 
@@ -74,6 +75,8 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(tmp), flags, 0o644)
+        # v3.0.1: umask 077 会削成 0600；Manifest 与 .strm 同卷，一并复位便于宿主排查
+        fchmod_media_fd(fd)
         try:
             fh = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:

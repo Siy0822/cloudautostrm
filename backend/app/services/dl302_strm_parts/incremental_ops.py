@@ -25,6 +25,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.media_permissions import chmod_media_dir, fchmod_media_fd
 from app.core.net_safety import is_path_within, validate_strm_root_path
 from app.models.drive_account import DriveAccount
 from app.models.drive_account_lsdir_cache import DriveAccountLsdirCache
@@ -55,6 +56,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(tmp), flags, 0o644)
+        # v3.0.1: umask 077 会削成 0600，媒体库非 root 扫描器读不到，显式复位
+        fchmod_media_fd(fd)
         try:
             fh = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:
@@ -223,6 +226,8 @@ def _apply_incremental_strm_ops_body(
     from app.services import dl302_strm as strm
 
     root.mkdir(parents=True, exist_ok=True)
+    # v3.0.1: umask 077 会把新建目录落成 0700，媒体库非 root 扫描器无法进入
+    chmod_media_dir(root)
     manifest_path = root / f"{strm._MANIFEST_PREFIX}{mode}.json"
     hashes_path = root / f"{strm._HASHES_PREFIX}{mode}.json"
     from app.services.dl302_strm_parts import manifest_store as mstore
@@ -540,6 +545,7 @@ def _apply_incremental_strm_ops_body(
                 try:
                     if new_p is not None and new_p != old_p:
                         new_p.parent.mkdir(parents=True, exist_ok=True)
+                        chmod_media_dir(new_p.parent)
                         if not new_p.exists():
                             if layout == "flat":
                                 shutil.copy2(str(old_p), str(new_p))

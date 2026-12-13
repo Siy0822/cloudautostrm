@@ -39,13 +39,14 @@ echo "    Alembic single head: $HEADS"
 echo "==> [1/4] Backend pytest"
 (cd "$ROOT_DIR/backend" && "$PY_BIN" -m pytest -q)
 
-echo "==> [2/4] Backend 6 static/ratchet gates (F823 + error_catalog + cross_module_calls + architecture_bounds + swallow + structure_ratchet)"
+echo "==> [2/4] Backend 7 static/ratchet gates (F823 + error_catalog + cross_module_calls + architecture_bounds + swallow + structure_ratchet + media_permissions)"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_static_f823.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_error_catalog.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_cross_module_calls.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_architecture_bounds.py" "$ROOT_DIR/backend/app"
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_swallow.py" --baseline
 "$PY_BIN" "$ROOT_DIR/backend/scripts/check_structure_ratchet.py" --baseline
+"$PY_BIN" "$ROOT_DIR/backend/scripts/check_media_permissions.py"
 
 echo "==> [3/4] Frontend unit tests, type-check & build"
 pnpm --dir "$ROOT_DIR/frontend" test

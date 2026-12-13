@@ -5,6 +5,84 @@
 
 ---
 
+## [v3.0.1] - 2026-12-13（本机在生产环境实际运行的三项改动汇总：光鸭 302 开关 / 媒体落盘权限 / 光鸭适配器修复）
+
+> **数据库迁移**：零新迁移（保持单一 Alembic head `20261211_v3000_merge_dl302_cas_tables`）；零新增路由、零 OpenAPI 变更。
+>
+> 本条目是**家里生产环境（armbian aarch64，镜像 v2.62.0）以只读 bind 补丁跑了数天的改动**汇总归档。为不打散评审，改动分成三块，各自也可独立上游：光鸭 302 对应 PR #18、媒体权限对应 PR #14、光鸭适配器对应 PR #13。
+
+---
+
+### 一、光鸭云盘可选用真 302 直连（`DL2_GUANGYA_TRANSPORT`）
+
+**问题**：`DL2_DRIVE_SPECS["guangya"].mode` 硬编码 `"proxy"`，全部播放字节过服务端。同一条 `.strm`、同一客户端网络真机实测：
+
+| 链路 | 实测速度 |
+|---|---|
+| CAS 反代（`x-dl2-mode: proxy`，206 流式） | **2.4–3.8 MB/s** |
+| CDN 直连（`x-dl2-mode: redirect`，302 → `*.guangyacdn.com`） | **18.8–26.9 MB/s**（单连接 400MB 稳态 24.9 MB/s） |
+
+反代上限就是家庭宽带上行（cloudflare `__up` 100MB/14.84s ≈ 6.7 MB/s），调 `DL2_PROXY_WINDOW_MB` / `DL2_PROXY_PARALLEL` 到不了这个量级。
+
+**修复**：`settings.dl2_guangya_transport`（`DL2_GUANGYA_TRANSPORT`，默认 `proxy`）+ `playback_contract.DL2_TRANSPORTS` / 纯函数 `normalize_dl2_transport()`（大小写与空白归一，空值/非法值回落 `proxy`），`DL2_DRIVE_SPECS["guangya"].mode` 改由该函数解析。默认值不变即零行为变化。
+
+**已知约束**：302 依赖光鸭 Token 有效（失效时报 4xx/5xx，不再有流式重试兜底）；带签直链对客户端可见（与 MediaFlux 一直的做法一致）；`.strm` 无需重新生成。
+
+**顺带实测结论**（免得后来人重复踩）：光鸭 CDN 对**单出口 IP 是总量限速**，多连接不聚合——同一 URL 4 段并行合计 7.8 MB/s；同 URL 单连接 96MB 21.8 MB/s vs 3×32MB 并行合计 7.9 MB/s；3 个不同文件 3 节点各 32MB 并发合计 23.1 MB/s（≈单连接上限，不叠加）；16 并发 9 个 503 + 7 个 206 合计 26.7 MB/s。遍历 17 个 CDN 节点，多数 19–29 MB/s，仅 `hssh02` / `hssh03` 只有 1.9–2.7 MB/s（劣质节点，但签名绑节点，换 host 会 404，服务端无法指定）。账号本身是 SVIP（总空间 549TB），不是会员档位限速。**所以 302 只解决「流量过本机」，解决不了「单 IP 上限」，别指望它到 90 MB/s。**
+
+---
+
+### 二、媒体落盘权限不再被凭据硬化 umask 077 削成 0600
+
+**问题**：`docker-entrypoint.sh` 自 v2.19.0（凭据硬化第 22 条）起以 `umask 077` 启动整棵进程树。该掩码对 `/app/backend/data` 是必要的，但同时作用于 `/strm` 媒体卷：`os.open(..., 0o644)` 被削成 `0600`，`Path.write_bytes()` / `Path.mkdir(parents=True)` 同理落成 `0600` 文件与 `0700` 目录；Emby / Jellyfin 官方镜像内扫描器以非 root（Emby 是 `bin`，uid 2）运行，读到 `-rw------- root:root` 直接被拒。
+
+现象：`.strm` / `.nfo` 已全量生成、CAS 侧「刷新成功」HTTP 204，但媒体库扫描 **0 秒「完成」**、条目不再增加，容器日志刷 `Permission denied`（实测单日 64,151 条）。问题不在 STRM 生成、不在 TMDB 刮削、也不在 Emby 刷新接口。
+
+**修复**：新增 `app/core/media_permissions.py`（文件 `0644` / 目录 `0755`，幂等、跳过符号链接、失败只告警不抛）；6 类落盘点显式 fchmod（`.strm` 原子写 3 处 + `_SafeDirCache` 新建目录 + NFO/封面 3 处 + 侧车）；`docker-entrypoint.sh` 把 `umask 077` 收窄到只作用于凭据面，媒体面 `exec` 前回归 `STRM_UMASK`（默认 `022`）；新增 `backend/scripts/check_media_permissions.py` 并接入 `scripts/run_tests.sh`。
+
+**真机验证**：放开权限后 Emby 三个库 29 秒扫描完成，条目数与磁盘 `.strm` 完全一致，海报/Logo/Thumb 全部抓取成功，`Permission denied` 归零。
+
+**运维提醒**：已有历史文件仍是 0600，需一次性 `chmod -R a+rX /strm`，或用定时任务兜底（家里用的是 5 分钟一次的 `cas-strm-perms.timer`）。
+
+---
+
+### 三、光鸭适配器三处修复
+
+1. **`init()` 的 `no_login` 不再无条件短路**：「添加账号」抽屉调 `POST /api/drive-accounts/auth/sms/start` 时用 `no_login=True` 造适配器，而 `guangya_adapter.init()` 首行 `if self.no_login: return False` 直接返回 False、既不抛 `DriveAuthRequired` 也不发短信，路由落进 else 分支报 `400 该凭据已有效，无需短信重新登录`——短信登录死路。现在带 token 时只做静默探活（`_try_user_info` → `_validate_token_via_fs`），绝不触发短信。
+2. **新增 `start_sms_login`**：让 `/auth/sms/start` 走与 pan123 / cloud189 / cloud139 一致的入口。
+3. **`_extract_items_strict` 识别空目录**：光鸭对空目录返回 `{"msg":"success","data":{}}`（无 `list` 键），旧实现判为 `ProtocolDriftError`，导致 `/Mediary Scout/Movies` 这类空目录让 lsdir 扫描与 STRM 全量同步整批失败。现在成功响应 + 无列表字段 + data 内无复合结构 → 返回 `[]`。
+4. **signin 的 captcha token 按 `meta.username` 单独签发**：光鸭 `captcha_token` 绑定 `(action, meta)` 且不可跨步骤复用；旧实现只在 `login_sms_init` 用 `meta.phone_number="+86 …"` 申请一次，再复用于 verification + signin，signin 必报 `captcha_invalid: meta.username expect … but got map[phone_number:+86 …]`，路由未捕获 `HTTPError` → 前端「填验证码后点验证 500」。现在 `submit_sms()` 在 signin 前用 `{"username": 纯数字}` 单独换新 token（失败回退旧 token）。
+
+实测矩阵已排除：`meta` 用 `{}` / `phone_number` / `VERIFICATION_PHONE` 都会被拒；`+86` 或纯数字均可，只要 key 是 `username`。`sms/send` 对真实手机号返回 200，说明发码步骤本身没问题。
+
+**实现位置**：这四项逻辑放在新文件 `app/extensions/adapters/guangya_login_support.py`，`guangya_adapter.py` 只留薄委托（`init` / `start_sms_login` / `submit_sms` / `captcha_init` / `_extract_items_strict`）。原因是 `structure_ratchet_baseline.json` 把该文件冻结在 1681 行（只许降不许增），直接加实现会被 `GROWN_OVERSIZED_FILE` 拦下。顺带把 3 处重复的列表键元组收成 `_ITEM_KEYS` 常量，文件从 1681 行降到 1668 行。
+
+---
+
+### 验证（本条目全量）
+
+```
+$ for v in "" redirect REDIRECT " redirect " bogus proxy; do DL2_GUANGYA_TRANSPORT="$v" python -c '...'; done
+''           -> guangya: proxy    | 189/115/139/123/aliyun:redirect, quark/uc:proxy
+'redirect'   -> guangya: redirect | 其余同上
+'REDIRECT'   -> guangya: redirect | 其余同上
+' redirect ' -> guangya: redirect | 其余同上
+'bogus'      -> guangya: proxy    | 其余同上
+'proxy'      -> guangya: proxy    | 其余同上
+
+LINE_ENDINGS_OK (checked=1032 files, violations=0)
+F823_F821_STATIC_CHECK_OK (backend/app)
+ERROR_CATALOG_OK (used=374, catalog=433, missing=0)
+ARCHITECTURE_BOUNDS_OK (eager_grpc=0, core_import_service=0, shell_import_core=0, cython_unsafe_async=0, service_import_api=0, route_raw_thread=0, route_raw_session=0)
+SWALLOW_BASELINE_OK (baseline=0, current=0, new=0)
+STRUCTURE_RATCHET_OK (oversized_functions=99/117, oversized_files=38/38, fat_route_db_calls=0/0)
+MEDIA_PERMISSIONS_OK (files=0644, dirs=0755, idempotent, symlink-safe, data=0700/0600)
+```
+
+`check_cross_module_calls.py` 报 62 issues，与本条目无关：在干净 `main` 上 `git stash -u` 后复跑同样 62 issues（其中 15 条是 `services/playback_sync.py` 引用 OSS 私有模块 `dl2_redirect` / `uds_control_service` / `edge_gateway` / `dl2_playback_probe` / `dl2_redirect_parts.router`，开源外壳里本就不存在）。未顺手改。
+
+---
+
 ## [v3.0.0] - 2026-12-12（v3.0.0 正式公开发布：Go 单二进制原生数据面 + 同盘多账号主/子号分流 + `media_parser/` 统一解析 + PB 级 DB Manifest + 全站 UX 第一公里闭环与 6 项真机收口打磨）
 
 > **数据库迁移**：包含 `v2.63.0` → `v3.0.0` 期间全部双库幂等迁移（单一 Alembic head **`20261211_v3000_merge_dl302_cas_tables`**，`SQLite` / `MySQL 8.0` 双库与 `Base.metadata` 零差异；OpenAPI 对齐 **`v3.0.0`** / **`523`** 条路径零漂移；Open-Core 架构为 **Go 单二进制原生数据面 `cloudautostrm-dataplane` + 37 个纯服务/核心 Cython 模块（0 路由 Cython）+ 开源控制面**，`NO_SHELL_IMPORT_CORE=0`、`scripts/sync_public_oss.py --dry-run` `8/8` 全绿；全套 8 道静态/吞错/错误码/跨模块/结构棘轮/换行/OSS 门禁全 **`0`**〔`fat_route_db_calls=0/0`、`oversized_functions=113/117`、`oversized_files=38/38`〕；Go 12/12 包 `-race` + `goleak` 全绿；全量 219 个后端隔离库套件 `0 failed`；前端 `vue-tsc` + 全量 Vitest + `vite build` 全绿；PWA `sw.js` 升级至 `cloudautostrm-shell-v3.0.0-r6`）。

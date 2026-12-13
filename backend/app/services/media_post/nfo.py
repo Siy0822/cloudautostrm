@@ -25,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from urllib3.util.retry import Retry
 
+from app.core.media_permissions import write_media_bytes
 from app.models.monitor_organize_run import MonitorOrganizePlanItem
 from app.services.dl302_strm import truncate_component_utf8
 from app.services.media_post.strm import DEFAULT_STRM_ROOT_DIR, load_strm_config_snapshot
@@ -553,7 +554,8 @@ def _download_image(url: str, dest: Path, *, overwrite: bool = False, timeout: i
             if dest.is_symlink():
                 return "failed"
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
+            # v3.0.1: umask 077 会让 poster/fanart 落成 0600，媒体库非 root 扫描器读不到封面
+            write_media_bytes(dest, data)
             return "downloaded"
 
         return "failed"
@@ -748,7 +750,8 @@ def _write_if_changed(path: Path, payload: bytes) -> str:
             except OSError as exc:
                 logger.debug("nfo read existing bytes failed path=%s: %s", path, exc)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(payload)
+        # v3.0.1: umask 077 会让 .nfo 落成 0600，媒体库非 root 扫描器读不到
+        write_media_bytes(path, payload)
         return "written"
     except OSError as exc:
         logger.warning("写 NFO 失败 path=%s: %s", path, exc)

@@ -58,57 +58,33 @@ def _extract_data(payload: Any) -> Any:
     return payload
 
 
+_ITEM_KEYS = ("list", "items", "records", "rows", "fileList", "files")
+
+
 def _extract_items(payload: Any) -> list[dict[str, Any]]:
     data = _extract_data(payload)
     if isinstance(data, list):
         return [item for item in data if isinstance(item, dict)]
-    if not isinstance(data, dict):
-        return []
-    for key in ("list", "items", "records", "rows", "fileList", "files"):
-        value = data.get(key)
-        if isinstance(value, list):
-            return [item for item in value if isinstance(item, dict)]
-    for key in ("list", "items", "records", "rows"):
-        value = payload.get(key) if isinstance(payload, dict) else None
-        if isinstance(value, list):
-            return [item for item in value if isinstance(item, dict)]
+    for holder in (data, payload):
+        if not isinstance(holder, dict):
+            continue
+        for key in _ITEM_KEYS:
+            value = holder.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
     return []
 
 
-def _extract_items_strict(payload: Any) -> list[dict[str, Any]]:
-    """严格提取光鸭列表字段：缺有效 list 键或 data 为非预期类型时抛 ProtocolDriftError，不伪装空目录。"""
-    from app.extensions.runtime.drive_op import ProtocolDriftError
+def _guangya_login_support() -> Any:
+    """光鸭登录/人机校验/空目录识别增强模块（独立文件，避免本文件超结构棘轮基线上限）。"""
+    from app.extensions.adapters import guangya_login_support
 
-    data = _extract_data(payload)
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
-    if isinstance(data, dict):
-        for key in ("list", "items", "records", "rows", "fileList", "files"):
-            if key in data:
-                value = data.get(key)
-                if isinstance(value, list):
-                    return [item for item in value if isinstance(item, dict)]
-                raise ProtocolDriftError(
-                    f"光鸭云盘列目录 data.{key} 类型非 list",
-                    drive_type="guangya",
-                    reason="invalid_items_type",
-                )
-    if isinstance(payload, dict):
-        for key in ("list", "items", "records", "rows"):
-            if key in payload:
-                value = payload.get(key)
-                if isinstance(value, list):
-                    return [item for item in value if isinstance(item, dict)]
-                raise ProtocolDriftError(
-                    f"光鸭云盘列目录 {key} 类型非 list",
-                    drive_type="guangya",
-                    reason="invalid_items_type",
-                )
-    raise ProtocolDriftError(
-        "光鸭云盘列目录响应缺少 list/items/records/rows/fileList/files 列表字段",
-        drive_type="guangya",
-        reason="missing_items",
-    )
+    return guangya_login_support
+
+
+def _extract_items_strict(payload: Any) -> list[dict[str, Any]]:
+    """严格提取光鸭列表字段（实现见 guangya_login_support，含空目录例外）。"""
+    return _guangya_login_support().extract_items_strict(payload, _extract_data, _ITEM_KEYS)
 
 
 def _to_bool(value: Any) -> bool:
@@ -331,6 +307,9 @@ class GuangyaClientLite:
         if not isinstance(payload, dict):
             raise RuntimeError("响应格式异常")
         return payload
+
+    def captcha_init(self, *, action: str, meta: dict[str, Any]) -> dict[str, Any]:
+        return _guangya_login_support().client_captcha_init(self, action=action, meta=meta)
 
     def login_sms_init(self, phone_number: str, captcha_token: str | None = None) -> dict[str, Any]:
         body: dict[str, Any] = {
@@ -1062,7 +1041,7 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         if isinstance(data, dict):
             if _extract_items(payload):
                 return True
-            if any(key in data for key in ("list", "items", "records", "rows", "fileList", "files", "page", "pageSize", "total", "hasMore")):
+            if any(key in data for key in (*_ITEM_KEYS, "page", "pageSize", "total", "hasMore")):
                 return True
         if isinstance(data, list):
             return True
@@ -1070,9 +1049,11 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         return False
 
     def init(self) -> Any:
-        # 匿名分享模式下不要探测用户态接口，避免公开预览场景被账号态失败干扰。
+        # 匿名分享模式下不要探测用户态接口；但 no_login 也被「文件管理/选目录」这类账号态调用复用
+        # （DatabaseAccountManager(db, no_login=True)），此时已带 token，直接 False 会让
+        # _ensure_login() 抛「未登录或 Token 无效」→ 浏览/选目录 500。改为静默探活，不触发短信。
         if self.no_login:
-            return False
+            return _guangya_login_support().probe_no_login(self)
         info = self._try_user_info()
         if info is None:
             info = self._refresh_and_get_user_info()
@@ -1111,6 +1092,9 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
             adapter=self,
         )
 
+    def start_sms_login(self, phone: str = "") -> Dict[str, Any]:
+        return _guangya_login_support().start_sms_login(self, phone)
+
     def send_sms(self) -> Dict[str, Any]:
         if not self._auth_state or self._auth_state.get("method") != "sms":
             raise RuntimeError("短信会话已失效，请重新检测账号")
@@ -1137,7 +1121,10 @@ class GuangyaAdapter(BaseCloudDriveAdapter):
         verification_token = _clean_text(_deep_get(verify_payload, "verification_token", "verificationToken"))
         if not verification_token:
             raise RuntimeError(_extract_message(verify_payload, "短信验证码校验失败"))
-        signin_payload = self._client.login_sms_signin(_clean_text(sms_code), verification_token, phone_number, captcha_token)
+        # signin 的 captcha token 绑定 meta.username（纯数字）且不可复用验证步骤的 token
+        signin_payload = _guangya_login_support().sms_signin(
+            self, _clean_text(sms_code), verification_token, phone_number, captcha_token
+        )
         access_token = _clean_text(signin_payload.get("access_token"))
         if not access_token:
             raise RuntimeError(_extract_message(signin_payload, "光鸭云盘登录失败"))
